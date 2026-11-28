@@ -8,17 +8,98 @@ export interface BundleResult {
   files: Array<{ name: string; path: string; bytes: number; docsIncluded: number }>;
 }
 
-function isIdentityDoc(doc: MemoryDocument): boolean {
+const EXCLUDED_IDENTITY_CONTAINS = [
+  "corenyan",
+  "freecore",
+  "novaline",
+  "ironflower",
+  "ishit",
+  "villagermind",
+  "junction",
+  "windows_appx",
+  "reverse_engineering",
+  "side_projects",
+  "reference-arch-distillation",
+  "imposter_breaker",
+  "codex_user-lynnhma-profile",
+  "codex_project-",
+  "codex_skill_"
+];
+
+function isExcludedFromIdentity(doc: MemoryDocument): boolean {
+  const id = doc.id.toLowerCase();
+  if (id.startsWith("page_arch_origin_") || id.startsWith("page_codex_2026-")) {
+    return true;
+  }
+  return EXCLUDED_IDENTITY_CONTAINS.some((token) => id.includes(token));
+}
+
+function identityTier(doc: MemoryDocument): number | null {
+  if (doc.kind === "correction") {
+    return 1;
+  }
+  if (doc.kind !== "page" || isExcludedFromIdentity(doc)) {
+    return null;
+  }
+
+  const id = doc.id.toLowerCase();
+  const hasAnchorTag = doc.tags.some((t) => t.toLowerCase() === "anchor");
+  if (id.includes("identity_user") || id.includes("mem_creator_") || hasAnchorTag) {
+    return 0;
+  }
+
+  if (
+    id.startsWith("page_identity_") ||
+    id.startsWith("page_arch_law_") ||
+    id.startsWith("page_arch_protocol_") ||
+    id === "page_codex_feedback-arch-persona"
+  ) {
+    return 2;
+  }
+
   const hay = `${doc.id} ${doc.title} ${doc.tags.join(" ")}`.toLowerCase();
-  return (
-    doc.kind === "correction" ||
+  if (
     hay.includes("identity") ||
     hay.includes("persona") ||
     hay.includes("principle") ||
     hay.includes("protocol") ||
     hay.includes("profile") ||
     hay.includes("contract")
-  );
+  ) {
+    return 2;
+  }
+
+  return null;
+}
+
+function pickBalancedTimeline(allTimeline: MemoryDocument[], maxEpisodes: number): MemoryDocument[] {
+  const harnesses = new Set(allTimeline.map((d) => d.harness || "unknown"));
+  if (harnesses.size <= 1 || allTimeline.length <= maxEpisodes) {
+    return allTimeline.slice(0, maxEpisodes);
+  }
+
+  const cap = Math.ceil(maxEpisodes * 0.6);
+  const counts = new Map<string, number>();
+  const picked: MemoryDocument[] = [];
+  const deferred: MemoryDocument[] = [];
+
+  for (const d of allTimeline) {
+    const key = d.harness || "unknown";
+    const cur = counts.get(key) ?? 0;
+    if (cur < cap && picked.length < maxEpisodes) {
+      picked.push(d);
+      counts.set(key, cur + 1);
+    } else {
+      deferred.push(d);
+    }
+  }
+
+  for (const d of deferred) {
+    if (picked.length >= maxEpisodes) break;
+    picked.push(d);
+  }
+
+  return picked.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 /**
@@ -52,23 +133,22 @@ export function buildMemoryBundle(
   }
   const active = docs.filter((d) => !superseded.has(d.id));
 
-  const identityAndCorrections = active
-    .filter((d) => d.kind === "correction" || (d.kind === "page" && isIdentityDoc(d)))
-    .sort((a, b) => {
-      if (a.kind === "correction" && b.kind !== "correction") return -1;
-      if (b.kind === "correction" && a.kind !== "correction") return 1;
-      return b.updatedAt.localeCompare(a.updatedAt);
-    });
+  const tieredIdentity = active
+    .map((doc) => ({ doc, tier: identityTier(doc) }))
+    .filter((item): item is { doc: MemoryDocument; tier: number } => item.tier !== null)
+    .sort((a, b) => a.tier - b.tier || b.doc.updatedAt.localeCompare(a.doc.updatedAt));
+
+  const identityAndCorrections = tieredIdentity.map((item) => item.doc);
 
   const identityIds = new Set(identityAndCorrections.map((d) => d.id));
   const knowledgePages = active
     .filter((d) => (d.kind === "page" || d.kind === "initiative") && !identityIds.has(d.id))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 
-  const recentTimeline = active
+  const allTimeline = active
     .filter((d) => d.kind === "observation" || d.kind === "world" || d.kind === "experience")
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-    .slice(0, maxEpisodes);
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const recentTimeline = pickBalancedTimeline(allTimeline, maxEpisodes);
 
   const now = new Date().toISOString();
   const renderSection = (header: string, list: MemoryDocument[], maxPerDocChars: number) => {

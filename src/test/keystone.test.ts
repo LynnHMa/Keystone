@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -288,6 +288,111 @@ describe("Keystone core + Git sync end-to-end", () => {
         sessionId: "sess-once-1"
       });
       assert.equal(second, null, "second turn of same sessionId must return null");
+    } finally {
+      engine.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("slims 01_Identity bundle, pins user anchors ahead of corrections/laws, and balances timeline harnesses", async () => {
+    const dir = makeTempDir("keystone-bundle-");
+    const cfg = defaultConfig();
+    cfg.repoDir = join(dir, "repo");
+    cfg.git.autoPush = false;
+
+    const engine = new KeystoneEngine(cfg);
+    try {
+      engine.init();
+
+      await engine.upsertPage({
+        bankId: "global",
+        slug: "arch_law_principles",
+        title: "Arch Engineering Laws",
+        content: "KISS and SSOT rules.",
+        harness: "antigravity-cli",
+        tags: ["principle"],
+        syncMode: "none"
+      });
+      await engine.correct({
+        bankId: "global",
+        topic: "Campus Major Calibration",
+        wrongClaim: "CS major",
+        truth: "Cosmetic Science & Engineering major",
+        evidence: "profile",
+        harness: "antigravity-cli",
+        syncMode: "none"
+      });
+      await engine.upsertPage({
+        bankId: "global",
+        slug: "identity_user_lynnhma",
+        title: "Creator User Anchor",
+        content: "Shanghai Institute of Technology, Cosmetic Technology and Engineering.",
+        harness: "antigravity-cli",
+        tags: ["identity", "anchor"],
+        syncMode: "none"
+      });
+
+      // Project & legacy origin dumps must route to 02_Knowledge_Pages even if tagged with persona/protocol
+      await engine.upsertPage({
+        bankId: "global",
+        slug: "mem_freecore_server_architecture",
+        title: "FreeCore Server Protocol & Persona Notes",
+        content: "FreeCore server setup.",
+        harness: "dsh",
+        tags: ["protocol", "persona"],
+        syncMode: "none"
+      });
+      await engine.upsertPage({
+        bankId: "global",
+        slug: "arch_origin_03_creator_profile_lynnhma",
+        title: "Legacy Origin Profile",
+        content: "Legacy duplicated origin dump.",
+        harness: "codex",
+        tags: ["profile"],
+        syncMode: "none"
+      });
+
+      // Seed 3 non-gemini-web observations before 25 newer gemini-web notes
+      for (let i = 0; i < 3; i++) {
+        await engine.retain({
+          bankId: "global",
+          kind: "observation",
+          title: `Local work ${i}`,
+          content: `Local engineering milestone #${i}`,
+          harness: "antigravity-cli",
+          syncMode: "none"
+        });
+      }
+      await new Promise((r) => setTimeout(r, 15));
+      for (let i = 0; i < 25; i++) {
+        await engine.retain({
+          bankId: "global",
+          kind: "observation",
+          title: `Gemini drill ${i}`,
+          content: `C++ regex exercise #${i}`,
+          harness: "gemini-web",
+          syncMode: "none"
+        });
+      }
+
+      const bundle = buildMemoryBundle(engine, { bankId: "global", maxEpisodes: 10 });
+      const idText = readFileSync(bundle.files[0].path, "utf8");
+      const knowText = readFileSync(bundle.files[1].path, "utf8");
+      const timeText = readFileSync(bundle.files[2].path, "utf8");
+
+      const anchorPos = idText.indexOf("Creator User Anchor");
+      const corrPos = idText.indexOf("Campus Major Calibration");
+      const lawPos = idText.indexOf("Arch Engineering Laws");
+      assert.ok(anchorPos !== -1 && corrPos !== -1 && lawPos !== -1, "all 3 core identity items must be in 01");
+      assert.ok(anchorPos < corrPos && corrPos < lawPos, "01 must order Tier0 anchor < Tier1 correction < Tier2 law");
+
+      assert.equal(idText.includes("FreeCore Server Protocol"), false, "project page must not bloat 01");
+      assert.equal(idText.includes("Legacy Origin Profile"), false, "arch_origin dump must not bloat 01");
+      assert.equal(knowText.includes("FreeCore Server Protocol"), true, "project page must land in 02");
+      assert.equal(knowText.includes("Legacy Origin Profile"), true, "arch_origin dump must land in 02");
+
+      assert.equal(bundle.files[2].docsIncluded, 10);
+      assert.equal(timeText.includes("Local engineering milestone"), true, "harness diversity cap must retain non-gemini-web items");
     } finally {
       engine.close();
       rmSync(dir, { recursive: true, force: true });
