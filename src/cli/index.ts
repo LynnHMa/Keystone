@@ -288,10 +288,16 @@ async function main(): Promise<void> {
         if (!saJson) {
           throw new Error("Missing GOOGLE_SERVICE_ACCOUNT_JSON environment variable.");
         }
+        const rawPhase = typeof flags.phase === "string" ? flags.phase : "all";
+        if (rawPhase !== "all" && rawPhase !== "harvest" && rawPhase !== "publish") {
+          throw new Error(`Invalid --phase value "${rawPhase}". Expected: all | harvest | publish.`);
+        }
         const report = await syncGoogleDocs(engine, {
           serviceAccountJson: saJson,
           bankId: typeof flags.bank === "string" ? flags.bank : undefined,
           maxEpisodes: typeof flags["max-episodes"] === "string" ? Number(flags["max-episodes"]) : 30,
+          phase: rawPhase,
+          stateFile: typeof flags["state-file"] === "string" ? flags["state-file"] : undefined,
           docIds: {
             identity: typeof flags.identity === "string" ? flags.identity : process.env.GDOC_ID_IDENTITY,
             knowledge: typeof flags.knowledge === "string" ? flags.knowledge : process.env.GDOC_ID_KNOWLEDGE,

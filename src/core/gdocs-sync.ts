@@ -1,5 +1,6 @@
-import { createSign } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { createHash, createSign } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { buildMemoryBundle } from "./bundle.js";
 import type { KeystoneEngine } from "./engine.js";
 
@@ -12,6 +13,14 @@ export interface ServiceAccountCredentials {
   token_uri?: string;
 }
 
+export type GDocsSyncPhase = "all" | "harvest" | "publish";
+
+export interface GDocsHarvestState {
+  harvestedCount: number;
+  inboxEmpty: boolean;
+  inboxSha256: string;
+}
+
 export interface GDocsSyncOptions {
   serviceAccountJson: string;
   docIds: {
@@ -22,12 +31,24 @@ export interface GDocsSyncOptions {
   };
   bankId?: string;
   maxEpisodes?: number;
+  phase?: GDocsSyncPhase;
+  stateFile?: string;
 }
 
 export interface GDocsSyncReport {
+  phase: GDocsSyncPhase;
   harvestedCount: number;
   inboxCleared: boolean;
+  inboxClearSkippedReason?: string;
   updatedDocs: Array<{ role: string; docId: string; status: "updated" | "unchanged" | "skipped"; chars: number }>;
+}
+
+export function normalizeDocText(text: string): string {
+  return text.replace(/\r\n/g, "\n").trim();
+}
+
+export function hashDocText(text: string): string {
+  return createHash("sha256").update(normalizeDocText(text), "utf8").digest("hex");
 }
 
 function base64Url(input: string | Buffer): string {
@@ -213,11 +234,28 @@ export function parseInboxEntries(rawText: string): Array<{ title: string; conte
   });
 }
 
+export function shouldClearInboxAfterPush(
+  state: GDocsHarvestState | null,
+  currentInboxText: string
+): { clear: boolean; reason?: string } {
+  if (!state) return { clear: false, reason: "no-harvest-state" };
+  if (state.harvestedCount === 0 && !state.inboxEmpty) {
+    return { clear: false, reason: "nothing-harvested" };
+  }
+  const currentHash = hashDocText(currentInboxText);
+  if (currentHash !== state.inboxSha256) {
+    return { clear: false, reason: "inbox-modified-during-sync" };
+  }
+  return { clear: true };
+}
+
 /**
- * End-to-end bidirectional sync:
- * 1) Harvests any new notes from `04_Gemini_Inbox` into Keystone and resets inbox to placeholder.
- * 2) Rebuilds the 3 Markdown bundles so harvested notes flow immediately into `03_Recent_Timeline`.
- * 3) Updates the 3 Google Docs in-place (keeping their Doc IDs so Gemini Gems auto-update live).
+ * End-to-end or two-phase bidirectional sync:
+ * - phase="harvest": Reads `04_Gemini_Inbox`, retains notes locally without clearing the Google Doc,
+ *   and optionally writes CAS state to `stateFile` so clearing waits until `git push` succeeds.
+ * - phase="publish": Runs AFTER `git push` succeeds; clears `04_Gemini_Inbox` only if its hash still
+ *   matches `stateFile` (CAS guard), then rebuilds & updates the 3 Gemini Gem Google Docs.
+ * - phase="all" (default): Legacy single-pass harvest -> clear -> publish.
  */
 export async function syncGoogleDocs(
   engine: KeystoneEngine,
@@ -228,16 +266,20 @@ export async function syncGoogleDocs(
     throw new Error("Invalid GOOGLE_SERVICE_ACCOUNT_JSON: missing client_email or private_key");
   }
 
+  const phase: GDocsSyncPhase = opts.phase ?? "all";
   const accessToken = await getServiceAccountAccessToken(creds);
   const bankId = opts.bankId || engine.config.globalBankId;
 
   let harvestedCount = 0;
   let inboxCleared = false;
+  let inboxClearSkippedReason: string | undefined;
 
-  // 1. Harvest 04_Gemini_Inbox if configured
-  if (opts.docIds.inbox && opts.docIds.inbox.trim()) {
+  // 1. Harvest phase (runs in "all" or "harvest")
+  if ((phase === "all" || phase === "harvest") && opts.docIds.inbox && opts.docIds.inbox.trim()) {
     const inboxId = opts.docIds.inbox.trim();
     const inboxDoc = await readGoogleDoc(accessToken, inboxId);
+    const inboxSha256 = hashDocText(inboxDoc.text);
+    const inboxEmpty = inboxDoc.text.trim() === "";
     const entries = parseInboxEntries(inboxDoc.text);
 
     for (const entry of entries) {
@@ -253,13 +295,50 @@ export async function syncGoogleDocs(
       harvestedCount++;
     }
 
-    if (harvestedCount > 0 || inboxDoc.text.trim() === "") {
+    const harvestState: GDocsHarvestState = {
+      harvestedCount,
+      inboxEmpty,
+      inboxSha256
+    };
+
+    if (opts.stateFile) {
+      mkdirSync(dirname(opts.stateFile), { recursive: true });
+      writeFileSync(opts.stateFile, JSON.stringify(harvestState, null, 2), "utf8");
+    }
+
+    if (phase === "all" && (harvestedCount > 0 || inboxEmpty)) {
       await replaceGoogleDocText(accessToken, inboxId, `${INBOX_PLACEHOLDER}\n\n`);
       inboxCleared = true;
     }
   }
 
-  // 2. Rebuild fresh Markdown bundles (including anything just harvested)
+  if (phase === "harvest") {
+    return {
+      phase,
+      harvestedCount,
+      inboxCleared: false,
+      updatedDocs: []
+    };
+  }
+
+  // 2. Deferred inbox clear in "publish" phase (only after Git push has succeeded, with CAS guard)
+  if (phase === "publish" && opts.docIds.inbox && opts.docIds.inbox.trim() && opts.stateFile && existsSync(opts.stateFile)) {
+    const state = JSON.parse(readFileSync(opts.stateFile, "utf8")) as GDocsHarvestState;
+    harvestedCount = state.harvestedCount;
+    const inboxId = opts.docIds.inbox.trim();
+    if (state.harvestedCount > 0 || state.inboxEmpty) {
+      const currentInbox = await readGoogleDoc(accessToken, inboxId);
+      const decision = shouldClearInboxAfterPush(state, currentInbox.text);
+      if (decision.clear) {
+        await replaceGoogleDocText(accessToken, inboxId, `${INBOX_PLACEHOLDER}\n\n`);
+        inboxCleared = true;
+      } else {
+        inboxClearSkippedReason = decision.reason;
+      }
+    }
+  }
+
+  // 3. Rebuild fresh Markdown bundles (including harvested notes + any concurrently pushed commits)
   const bundle = buildMemoryBundle(engine, {
     bankId,
     maxEpisodes: opts.maxEpisodes ?? 30
@@ -289,8 +368,10 @@ export async function syncGoogleDocs(
   }
 
   return {
+    phase,
     harvestedCount,
     inboxCleared,
+    ...(inboxClearSkippedReason ? { inboxClearSkippedReason } : {}),
     updatedDocs
   };
 }

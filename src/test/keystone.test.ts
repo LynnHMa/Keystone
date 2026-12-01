@@ -7,7 +7,13 @@ import { describe, it } from "node:test";
 import { buildMemoryBundle } from "../core/bundle.js";
 import { defaultConfig } from "../core/config.js";
 import { KeystoneEngine } from "../core/engine.js";
-import { buildReplaceDocRequests, INBOX_PLACEHOLDER, parseInboxEntries } from "../core/gdocs-sync.js";
+import {
+  buildReplaceDocRequests,
+  hashDocText,
+  INBOX_PLACEHOLDER,
+  parseInboxEntries,
+  shouldClearInboxAfterPush
+} from "../core/gdocs-sync.js";
 import { redactSecrets } from "../core/redact.js";
 
 function makeTempDir(prefix: string): string {
@@ -242,6 +248,22 @@ describe("Keystone core + Git sync end-to-end", () => {
 
     const nonEmptyReqs = buildReplaceDocRequests(42, "updated");
     assert.equal(nonEmptyReqs.length, 2, "non-empty doc should delete 1..41 then insert at 1");
+
+    const snap = {
+      harvestedCount: 2,
+      inboxEmpty: false,
+      inboxSha256: hashDocText(multi)
+    };
+    assert.deepEqual(
+      shouldClearInboxAfterPush(snap, multi.replace(/\n/g, "\r\n") + "\n"),
+      { clear: true },
+      "unchanged inbox (ignoring CRLF/trailing newline) must clear after push"
+    );
+    assert.deepEqual(
+      shouldClearInboxAfterPush(snap, multi + "\n---\n刚贴进去的新笔记"),
+      { clear: false, reason: "inbox-modified-during-sync" },
+      "concurrent user edit during push must prevent wiping 04_Gemini_Inbox"
+    );
   });
 
   it("injects Keystone context once per session and skips recall on tiny greetings", async () => {
